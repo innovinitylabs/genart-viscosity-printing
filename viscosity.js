@@ -29,6 +29,8 @@ class Viscosity{
       wipeStrength: 0.35,
       pressWarpStrength: 0.007,
       detail: 3,
+      textureIntensity: 0.5,
+      noiseStyle: "mixed",
       inkOrder: ["low","medium","high"]
     };
   }
@@ -44,10 +46,12 @@ class Viscosity{
       const r = Math.sin(t)*43758.5453;
       return r - Math.floor(r);
     };
-    const n00 = s(xi*374761393 + yi*668265263 + 0);
-    const n10 = s((xi+1)*374761393 + yi*668265263 + 0);
-    const n01 = s(xi*374761393 + (yi+1)*668265263 + 0);
-    const n11 = s((xi+1)*374761393 + (yi+1)*668265263 + 0);
+    // Add seed to make noise deterministic
+    const seed = this.params.seed || 0;
+    const n00 = s(xi*374761393 + yi*668265263 + seed);
+    const n10 = s((xi+1)*374761393 + yi*668265263 + seed);
+    const n01 = s(xi*374761393 + (yi+1)*668265263 + seed);
+    const n11 = s((xi+1)*374761393 + (yi+1)*668265263 + seed);
     const u = xf*xf*(3-2*xf);
     const v = yf*yf*(3-2*yf);
     const x1 = n00*(1-u) + n10*u;
@@ -66,6 +70,7 @@ class Viscosity{
 
   plateDepth(x,y){
     const d = this.fbm(x,y,this.params.detail,0.008);
+    
     // add etched lines
     let line = 0;
     for(let i=0;i<6;i++){
@@ -79,12 +84,27 @@ class Viscosity{
       const k = Math.exp(-Math.pow(n/width, 2));
       line += k * 0.25;
     }
-    let depth = d*0.9 + line*0.1;
+    
+    // Add plate wear and scratches
+    let wear = 0;
+    for(let i=0;i<8;i++){
+      const ang = this.hash(i+5000)*Math.PI*2;
+      const cx = this.hash(i+6000)*this.w;
+      const cy = this.hash(i+7000)*this.h;
+      const dx = Math.cos(ang), dy = Math.sin(ang);
+      const t = ((x-cx)*dx + (y-cy)*dy);
+      const n = Math.abs(((x-cx)*-dy + (y-cy)*dx));
+      const width = 0.5 + 2*this.hash(i+8000);
+      const k = Math.exp(-Math.pow(n/width, 2));
+      wear += k * 0.15;
+    }
+    
+    let depth = d*0.8 + line*0.1 + wear*0.1;
     return this.remap(depth, 0, 1, 0, 1);
   }
 
   hash(n){ // deterministic hash 0..1
-    let x = Math.sin(n + this.params.seed*0.000001)*10000;
+    let x = Math.sin(n + this.params.seed)*10000;
     return x - Math.floor(x);
   }
 
@@ -130,30 +150,77 @@ class Viscosity{
         else if(d >= tm) ink = pal.medium;
         else ink = pal.low;
 
-        // edge softening via neighbor sampling
-        let neighbor = d;
-        neighbor += this.plateDepth(p.x+1,p.y);
-        neighbor += this.plateDepth(p.x-1,p.y);
-        neighbor += this.plateDepth(p.x,p.y+1);
-        neighbor += this.plateDepth(p.x,p.y-1);
-        neighbor /= 5;
-
+        // Enhanced edge softening with ink bleeding
         let mixC = ink;
-        if((d >= th && neighbor < th) || (d < tm && neighbor >= tm) || (d >= tm && d < th && (neighbor < tm || neighbor >= th))){
-          const alt = (d >= th) ? pal.medium : (d < tm ? pal.medium : pal.low);
-          mixC = [
-            ink[0]*(1-edgeMix) + alt[0]*edgeMix,
-            ink[1]*(1-edgeMix) + alt[1]*edgeMix,
-            ink[2]*(1-edgeMix) + alt[2]*edgeMix,
-            255
-          ];
+        let edgeEffect = 0;
+        
+        if(x % 2 === 0 && y % 2 === 0) { // Only check every other pixel for performance
+          const neighbor = this.plateDepth(p.x+1,p.y);
+          const neighbor2 = this.plateDepth(p.x,p.y+1);
+          
+          // Check for ink boundaries
+          if((d >= th && neighbor < th) || (d < tm && neighbor >= tm) || (d >= tm && d < th && (neighbor < tm || neighbor >= th))){
+            const alt = (d >= th) ? pal.medium : (d < tm ? pal.medium : pal.low);
+            edgeEffect = edgeMix;
+            mixC = [
+              ink[0]*(1-edgeEffect) + alt[0]*edgeEffect,
+              ink[1]*(1-edgeEffect) + alt[1]*edgeEffect,
+              ink[2]*(1-edgeEffect) + alt[2]*edgeEffect,
+              255
+            ];
+          }
+          
+          // Add ink bleeding effect
+          const bleedNoise = this.vnoise(x*0.03, y*0.03) * 0.3;
+          edgeEffect += bleedNoise * 0.1;
         }
 
         const wip = this.remap(wipe,0,1,0.85,1.0);
+        
+        // Add high-frequency noise for authentic texture
+        const textureIntensity = this.params.textureIntensity || 0.5;
+        const noiseStyle = this.params.noiseStyle || "mixed";
+        
+        let totalNoise = 0;
+        
+        if(noiseStyle === "print" || noiseStyle === "mixed") {
+          // Print grain noise (high frequency)
+          totalNoise += (this.vnoise(x*3.0, y*3.0) - 0.5) * 0.4;
+          // Fine detail noise (very high frequency)
+          totalNoise += (this.vnoise(x*6.0, y*6.0) - 0.5) * 0.2;
+        }
+        
+        if(noiseStyle === "paper" || noiseStyle === "mixed") {
+          // Paper grain noise (medium frequency)
+          totalNoise += (this.vnoise(x*1.5, y*1.5) - 0.5) * 0.3;
+          // Paper fiber noise (low frequency)
+          totalNoise += (this.vnoise(x*0.8, y*0.8) - 0.5) * 0.2;
+        }
+        
+        if(noiseStyle === "ink" || noiseStyle === "mixed") {
+          // Ink particle noise (medium frequency)
+          totalNoise += (this.vnoise(x*2.5, y*2.5) - 0.5) * 0.25;
+          // Ink flow noise (low frequency)
+          totalNoise += (this.vnoise(x*1.0, y*1.0) - 0.5) * 0.15;
+        }
+        
+        // Apply texture intensity
+        totalNoise *= textureIntensity;
+        
+        // Add dithering effect for authentic print look
+        const ditherNoise = (this.vnoise(x*10.0, y*10.0) - 0.5) * 0.08 * textureIntensity;
+        
+        // Add halftone dot effect
+        const halftoneX = Math.sin(x * 0.15) * Math.cos(y * 0.15);
+        const halftoneY = Math.cos(x * 0.15) * Math.sin(y * 0.15);
+        const halftoneNoise = (this.vnoise(halftoneX, halftoneY) - 0.5) * 0.05 * textureIntensity;
+        
+        const texture = 1.0 + totalNoise + ditherNoise + halftoneNoise;
+        
         const col = [
-          Math.min(255, mixC[0]*wip),
-          Math.min(255, mixC[1]*wip),
-          Math.min(255, mixC[2]*wip),
+          Math.min(255, Math.max(0, mixC[0]*wip*texture)),
+          Math.min(255, Math.max(0, mixC[1]*wip*texture)),
+          Math.min(255, Math.max(0, mixC[2]*wip*texture)),
           255
         ];
 
